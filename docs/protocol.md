@@ -5,7 +5,7 @@ TailConnector uses a symmetric peer-to-peer HTTP/1.1 protocol over Tailscale Wir
 
 - **Default Port**: `19876` (configurable)
 - **Bind Address**: Strictly bound to the local node's Tailscale IPv4 address (`100.x.y.z`), never `0.0.0.0`.
-- **Scope (Phase 1)**: Plain UTF-8 text (`text/plain`).
+- **Scope**: Plain UTF-8 text (`text/plain`) and clipboard images (`image/png`, `image/jpeg`, `image/webp`, `image/gif`).
 
 ---
 
@@ -38,7 +38,7 @@ Probes device metadata and capability support.
   "device_name": "DESKTOP-JFRDKVR",
   "os": "windows",
   "app_version": "0.1.0",
-  "capabilities": ["text"]
+  "capabilities": ["text", "image"]
 }
 ```
 - `os`: `"windows"` or `"android"`
@@ -90,6 +90,46 @@ Fetches the most recent `ClipboardPayload` held by the remote node (for manual p
 **Response**:
 - `200 OK` (`application/json`): returns a `ClipboardPayload` object.
 - `204 No Content`: when no clipboard payload has been captured or received yet.
+
+---
+
+### `POST /v1/clipboard/image`
+Pushes a clipboard image update from an origin device to peers as raw binary bytes.
+
+**Request Size Limit**:
+- Empty bodies (`0` bytes) are rejected with `400 Bad Request`.
+- Bodies exceeding `max_image_bytes` (default `15728640` bytes / 15 MiB) are rejected with `413 Payload Too Large`.
+
+**Request Headers**:
+- `Authorization: Bearer <token>` (when `token` is configured)
+- `Content-Type`: one of `image/png`, `image/jpeg`, `image/webp`, `image/gif` (optional parameters like `;charset=...` stripped; case-insensitive)
+- `X-TC-Event-Id`: UUID v4 string
+- `X-TC-Origin-Device-Id`: Tailscale node ID of origin device
+- `X-TC-Origin-Device-Name`: Percent-encoded UTF-8 device name
+- `X-TC-Timestamp-Ms`: Unix epoch timestamp in milliseconds
+- `X-TC-Sha256`: Lowercase hex SHA-256 of the raw request body bytes
+
+**Request Body**:
+- Raw image bytes (`1 <= len <= max_image_bytes`).
+
+**Validation & Deduplication Rules**:
+1. Same-user Tailnet peer IP check (`403 Forbidden`) and Bearer token check (`401 Unauthorized`).
+2. `Content-Type` MUST be a supported `image/*` MIME (`400 Bad Request` otherwise).
+3. Body MUST be non-empty (`400 Bad Request`) and `<= max_image_bytes` (`413 Payload Too Large`).
+4. `X-TC-Sha256` MUST equal the lowercase hex SHA-256 of the raw body bytes (`400 Bad Request` on mismatch).
+5. If `X-TC-Origin-Device-Id == Self.ID`, respond `200 OK` with `{"status":"ignored","reason":"self_origin"}`.
+6. If sync is disabled on the receiving node, respond `200 OK` with `{"status":"ignored","reason":"sync_disabled"}`.
+7. If `sha256` matches the most recently applied or locally copied hash, respond `200 OK` with `{"status":"ignored","reason":"duplicate"}`.
+8. Otherwise, apply the image to the local OS clipboard (with loop suppression active), record as latest image, and respond `200 OK` with `{"status":"applied","reason":null}`.
+
+---
+
+### `GET /v1/clipboard/image/latest`
+Fetches the most recent clipboard image held by the remote node.
+
+**Response**:
+- `200 OK`: raw image bytes with `Content-Type` and `X-TC-Event-Id`, `X-TC-Origin-Device-Id`, `X-TC-Origin-Device-Name`, `X-TC-Timestamp-Ms`, `X-TC-Sha256` headers.
+- `204 No Content`: when no image payload has been captured or received yet.
 
 ---
 

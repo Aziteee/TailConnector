@@ -16,6 +16,7 @@ uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tray-icon = "0.19"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_DataExchange",

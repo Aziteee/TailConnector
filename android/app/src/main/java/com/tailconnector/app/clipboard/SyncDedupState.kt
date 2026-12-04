@@ -19,18 +19,38 @@ class SyncDedupState(
         syncEnabled: Boolean,
         nowMs: Long = System.currentTimeMillis()
     ): IncomingDecision {
-        if (selfId.isNotEmpty() && payload.originDeviceId == selfId) {
+        val decision = onIncomingHash(
+            sha256 = payload.sha256,
+            originDeviceId = payload.originDeviceId,
+            selfId = selfId,
+            syncEnabled = syncEnabled,
+            nowMs = nowMs
+        )
+        if (decision is IncomingDecision.Apply) {
+            latestPayload = payload
+        }
+        return decision
+    }
+
+    @Synchronized
+    fun onIncomingHash(
+        sha256: String,
+        originDeviceId: String,
+        selfId: String,
+        syncEnabled: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): IncomingDecision {
+        if (selfId.isNotEmpty() && originDeviceId == selfId) {
             return IncomingDecision.Ignored("self_origin")
         }
         if (!syncEnabled) {
             return IncomingDecision.Ignored("sync_disabled")
         }
-        if (lastHash == payload.sha256) {
+        if (lastHash == sha256) {
             return IncomingDecision.Ignored("duplicate")
         }
-        lastHash = payload.sha256
+        lastHash = sha256
         lastRemoteApplyMs = nowMs
-        latestPayload = payload
         return IncomingDecision.Apply
     }
 
@@ -40,7 +60,15 @@ class SyncDedupState(
         nowMs: Long = System.currentTimeMillis()
     ): Boolean {
         if (text.isEmpty()) return false
-        val hash = sha256Hex(text)
+        return shouldBroadcastLocalHash(sha256Hex(text), nowMs)
+    }
+
+    @Synchronized
+    fun shouldBroadcastLocalHash(
+        hash: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (hash.isEmpty()) return false
         if (lastHash == hash) {
             return false
         }

@@ -6,6 +6,52 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CONTENT_TYPE_TEXT: &str = "text/plain";
 
+pub const HEADER_EVENT_ID: &str = "x-tc-event-id";
+pub const HEADER_ORIGIN_DEVICE_ID: &str = "x-tc-origin-device-id";
+pub const HEADER_ORIGIN_DEVICE_NAME: &str = "x-tc-origin-device-name";
+pub const HEADER_TIMESTAMP_MS: &str = "x-tc-timestamp-ms";
+pub const HEADER_SHA256: &str = "x-tc-sha256";
+
+pub fn normalize_image_mime(raw: &str) -> Option<String> {
+    let mime = raw.split(';').next()?.trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" => Some(mime),
+        _ => None,
+    }
+}
+
+pub fn percent_encode_header(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+pub fn percent_decode_header(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub protocol_version: u32,
@@ -70,10 +116,14 @@ impl ClipboardResponse {
     }
 }
 
-pub fn sha256_hex(text: &str) -> String {
+pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
+    hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+pub fn sha256_hex(text: &str) -> String {
+    sha256_hex_bytes(text.as_bytes())
 }
 
 pub fn constant_time_eq(a: &str, b: &str) -> bool {

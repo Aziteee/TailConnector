@@ -9,6 +9,58 @@ const val PROTOCOL_VERSION = 1
 const val CONTENT_TYPE_TEXT = "text/plain"
 const val DEFAULT_PORT = 19876
 const val DEFAULT_MAX_TEXT_BYTES = 1_048_576
+const val DEFAULT_MAX_IMAGE_BYTES = 15_728_640
+
+const val HEADER_EVENT_ID = "X-TC-Event-Id"
+const val HEADER_ORIGIN_DEVICE_ID = "X-TC-Origin-Device-Id"
+const val HEADER_ORIGIN_DEVICE_NAME = "X-TC-Origin-Device-Name"
+const val HEADER_TIMESTAMP_MS = "X-TC-Timestamp-Ms"
+const val HEADER_SHA256 = "X-TC-Sha256"
+
+private val SUPPORTED_IMAGE_MIMES = setOf("image/png", "image/jpeg", "image/webp", "image/gif")
+
+fun normalizeImageMime(raw: String?): String? {
+    val mime = raw?.substringBefore(';')?.trim()?.lowercase() ?: return null
+    return if (mime in SUPPORTED_IMAGE_MIMES) mime else null
+}
+
+fun percentEncodeHeader(input: String): String {
+    val bytes = input.toByteArray(Charsets.UTF_8)
+    val sb = StringBuilder(bytes.size)
+    for (b in bytes) {
+        val u = b.toInt() and 0xFF
+        val isUnreserved = (u in 'A'.code..'Z'.code) ||
+            (u in 'a'.code..'z'.code) ||
+            (u in '0'.code..'9'.code) ||
+            u == '-'.code || u == '_'.code || u == '.'.code || u == '~'.code
+        if (isUnreserved) {
+            sb.append(u.toChar())
+        } else {
+            sb.append("%%%02X".format(u))
+        }
+    }
+    return sb.toString()
+}
+
+fun percentDecodeHeader(input: String): String {
+    val bytes = input.toByteArray(Charsets.UTF_8)
+    val out = ArrayList<Byte>(bytes.size)
+    var i = 0
+    while (i < bytes.size) {
+        if (bytes[i] == '%'.code.toByte() && i + 2 < bytes.size) {
+            val hex = String(bytes, i + 1, 2, Charsets.US_ASCII)
+            val parsed = hex.toIntOrNull(16)
+            if (parsed != null) {
+                out.add(parsed.toByte())
+                i += 3
+                continue
+            }
+        }
+        out.add(bytes[i])
+        i++
+    }
+    return String(out.toByteArray(), Charsets.UTF_8)
+}
 
 @Serializable
 data class DeviceInfo(
@@ -166,6 +218,7 @@ data class DaemonConfigDto(
     @SerialName("sync_enabled") val syncEnabled: Boolean = true,
     @SerialName("respect_sensitive") val respectSensitive: Boolean = true,
     @SerialName("max_text_bytes") val maxTextBytes: Int = DEFAULT_MAX_TEXT_BYTES,
+    @SerialName("max_image_bytes") val maxImageBytes: Int = DEFAULT_MAX_IMAGE_BYTES,
     @SerialName("tailscale_socket") val tailscaleSocket: String = "",
     @SerialName("ignored_devices") val ignoredDevices: List<String> = emptyList()
 )
@@ -213,10 +266,12 @@ data class ActionResultDto(
     val output: String = ""
 )
 
-fun sha256Hex(text: String): String {
-    val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+fun sha256Hex(bytes: ByteArray): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
     return digest.joinToString("") { "%02x".format(it) }
 }
+
+fun sha256Hex(text: String): String = sha256Hex(text.toByteArray(Charsets.UTF_8))
 
 fun constantTimeEquals(a: String, b: String): Boolean {
     val ab = a.toByteArray(Charsets.UTF_8)

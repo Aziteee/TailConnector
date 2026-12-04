@@ -8,13 +8,14 @@ mod tailscale_uds;
 
 use crate::config::{config_path, load_or_create_at};
 use crate::control_uds::run_control_uds_server;
-use crate::ipc_hook::run_ipc_hook_server;
+use crate::ipc_hook::{run_image_handoff_server, run_ipc_hook_server};
 use crate::protocol::APP_VERSION;
 use crate::sync::{run_http_server_supervisor, DaemonState};
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_DATA_DIR: &str = "/data/adb/tailconnectord";
@@ -63,6 +64,19 @@ async fn main() {
 
     let (rebind_tx, rebind_rx) = mpsc::unbounded_channel();
     let state = Arc::new(DaemonState::new(data_dir.clone(), cfg, rebind_tx, false));
+
+    match TcpListener::bind("127.0.0.1:0").await {
+        Ok(handoff_listener) => {
+            if let Ok(addr) = handoff_listener.local_addr() {
+                *state.handoff_port.write().await = addr.port();
+                info!("image handoff server listening on http://{addr}");
+            }
+            tokio::spawn(run_image_handoff_server(Arc::clone(&state), handoff_listener));
+        }
+        Err(err) => {
+            warn!("failed to bind loopback image handoff server: {err}");
+        }
+    }
 
     tokio::spawn(run_ipc_hook_server(Arc::clone(&state), false));
     tokio::spawn(run_control_uds_server(Arc::clone(&state)));

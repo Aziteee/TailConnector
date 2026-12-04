@@ -1,14 +1,17 @@
 use crate::config::DaemonConfig;
 use crate::protocol::{
-    constant_time_eq, sha256_hex, ClipboardPayload, ClipboardResponse, DeviceInfo, APP_VERSION,
-    CONTENT_TYPE_TEXT, PROTOCOL_VERSION,
+    constant_time_eq, normalize_image_mime, percent_decode_header, percent_encode_header,
+    sha256_hex, sha256_hex_bytes, ClipboardPayload, ClipboardResponse, DeviceInfo, APP_VERSION,
+    CONTENT_TYPE_TEXT, HEADER_EVENT_ID, HEADER_ORIGIN_DEVICE_ID, HEADER_ORIGIN_DEVICE_NAME,
+    HEADER_SHA256, HEADER_TIMESTAMP_MS, PROTOCOL_VERSION,
 };
 use crate::tailscale_uds::{
     detect_socket_path, query_status_uds, PeerInfo, TailscaleSnapshot,
 };
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
@@ -20,10 +23,34 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 const PEER_BACKOFF_DURATION: Duration = Duration::from_secs(60);
 const MAX_JSON_OVERHEAD: usize = 4096;
+const MAX_HTTP_BODY_LIMIT: usize = 32 * 1024 * 1024;
 const MAX_LOGS: usize = 20;
+const HANDOFF_TTL: Duration = Duration::from_secs(120);
+const MAX_HANDOFF_ENTRIES: usize = 4;
+
+#[derive(Debug, Clone)]
+pub struct HandoffImage {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub origin: String,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct LatestImageMeta {
+    pub event_id: String,
+    pub origin_device_id: String,
+    pub origin_device_name: String,
+    pub timestamp_ms: u64,
+    pub content_type: String,
+    pub sha256: String,
+    pub file_path: PathBuf,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncLogEntry {
@@ -38,6 +65,7 @@ pub struct SyncLogEntry {
 pub struct SyncRuntimeState {
     pub last_hash: Option<String>,
     pub latest_payload: Option<ClipboardPayload>,
+    pub latest_image: Option<LatestImageMeta>,
     pub peer_backoff: HashMap<String, Instant>,
     pub peer_reachable: HashMap<String, bool>,
     pub sync_logs: Vec<SyncLogEntry>,
@@ -57,6 +85,9 @@ pub struct DaemonState {
     pub rebind_tx: mpsc::UnboundedSender<()>,
     pub http_client: reqwest::Client,
     pub allow_loopback_for_tests: bool,
+    pub handoff_token: String,
+    pub handoff_port: RwLock<u16>,
+    pub handoff_images: Mutex<HashMap<String, HandoffImage>>,
 }
 
 impl DaemonState {
@@ -68,9 +99,10 @@ impl DaemonState {
     ) -> Self {
         let http_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(1500))
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(20))
             .build()
             .expect("reqwest client build");
+        let handoff_token = sha256_hex(&format!("{}-{}", Uuid::new_v4(), Uuid::new_v4()));
 
         Self {
             data_dir,
@@ -81,6 +113,9 @@ impl DaemonState {
             rebind_tx,
             http_client,
             allow_loopback_for_tests,
+            handoff_token,
+            handoff_port: RwLock::new(0),
+            handoff_images: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -119,6 +154,9 @@ pub fn build_tailnet_router(state: Arc<DaemonState>) -> Router {
         .route("/v1/info", get(handle_info))
         .route("/v1/clipboard", post(handle_post_clipboard))
         .route("/v1/clipboard/latest", get(handle_get_latest))
+        .route("/v1/clipboard/image", post(handle_post_image))
+        .route("/v1/clipboard/image/latest", get(handle_get_latest_image))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_LIMIT))
         .with_state(state)
 }
 
@@ -168,7 +206,7 @@ async fn handle_info(
         device_name,
         os: "android".to_string(),
         app_version: APP_VERSION.to_string(),
-        capabilities: vec!["text".to_string()],
+        capabilities: vec!["text".to_string(), "image".to_string()],
     }))
 }
 
@@ -256,6 +294,279 @@ async fn handle_post_clipboard(
     Ok(Json(ClipboardResponse::applied()))
 }
 
+fn header_str(headers: &HeaderMap, name: &str) -> String {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+pub fn format_image_log(mime: &str, bytes_len: usize) -> String {
+    let subtype = mime
+        .split('/')
+        .nth(1)
+        .unwrap_or("IMG")
+        .to_ascii_uppercase();
+    if bytes_len >= 1024 * 1024 {
+        format!("[Image {subtype} {:.1}MB]", bytes_len as f64 / (1024.0 * 1024.0))
+    } else if bytes_len >= 1024 {
+        format!("[Image {subtype} {}KB]", (bytes_len + 512) / 1024)
+    } else {
+        format!("[Image {subtype} {bytes_len}B]")
+    }
+}
+
+async fn persist_latest_image(
+    state: &DaemonState,
+    meta_without_path: (String, String, String, u64, String, String),
+    bytes: &[u8],
+) -> LatestImageMeta {
+    let cache_dir = state.data_dir.join("cache");
+    let file_path = cache_dir.join("latest_image.bin");
+    let cache_dir_c = cache_dir.clone();
+    let file_path_c = file_path.clone();
+    let bytes_owned = bytes.to_vec();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(err) = std::fs::create_dir_all(&cache_dir_c) {
+            warn!("failed to create image cache dir {}: {err}", cache_dir_c.display());
+        } else if let Err(err) = std::fs::write(&file_path_c, &bytes_owned) {
+            warn!("failed to persist latest image {}: {err}", file_path_c.display());
+        }
+    })
+    .await;
+    LatestImageMeta {
+        event_id: meta_without_path.0,
+        origin_device_id: meta_without_path.1,
+        origin_device_name: meta_without_path.2,
+        timestamp_ms: meta_without_path.3,
+        content_type: meta_without_path.4,
+        sha256: meta_without_path.5,
+        file_path,
+    }
+}
+
+async fn handle_get_latest_image(
+    State(state): State<Arc<DaemonState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<axum::response::Response, StatusCode> {
+    authorize_request(&state, remote, &headers).await?;
+
+    let meta = {
+        let rt = state.runtime.lock().await;
+        rt.latest_image.clone()
+    };
+    let Some(meta) = meta else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    let path = meta.file_path.clone();
+    let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || std::fs::read(&path)).await else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    if sha256_hex_bytes(&bytes) != meta.sha256 {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
+    let mut resp_headers = HeaderMap::new();
+    if let Ok(ct) = HeaderValue::from_str(&meta.content_type) {
+        resp_headers.insert(header::CONTENT_TYPE, ct);
+    }
+    if let Ok(v) = HeaderValue::from_str(&meta.event_id) {
+        resp_headers.insert(HEADER_EVENT_ID, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&meta.origin_device_id) {
+        resp_headers.insert(HEADER_ORIGIN_DEVICE_ID, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&percent_encode_header(&meta.origin_device_name)) {
+        resp_headers.insert(HEADER_ORIGIN_DEVICE_NAME, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&meta.timestamp_ms.to_string()) {
+        resp_headers.insert(HEADER_TIMESTAMP_MS, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&meta.sha256) {
+        resp_headers.insert(HEADER_SHA256, v);
+    }
+
+    Ok((StatusCode::OK, resp_headers, bytes).into_response())
+}
+
+async fn handle_post_image(
+    State(state): State<Arc<DaemonState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<ClipboardResponse>, StatusCode> {
+    authorize_request(&state, remote, &headers).await?;
+
+    let raw_ct = header_str(&headers, header::CONTENT_TYPE.as_str());
+    let Some(mime) = normalize_image_mime(&raw_ct) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if body.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let (max_image_bytes, sync_enabled) = {
+        let cfg = state.config.read().await;
+        (cfg.max_image_bytes, cfg.sync_enabled)
+    };
+    if body.len() > max_image_bytes {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    let expected_sha = header_str(&headers, HEADER_SHA256).to_ascii_lowercase();
+    let actual_sha = sha256_hex_bytes(&body);
+    if expected_sha.is_empty() || expected_sha != actual_sha {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let origin_device_id = header_str(&headers, HEADER_ORIGIN_DEVICE_ID);
+    let origin_device_name = {
+        let raw = header_str(&headers, HEADER_ORIGIN_DEVICE_NAME);
+        let decoded = percent_decode_header(&raw);
+        if decoded.is_empty() {
+            "peer".to_string()
+        } else {
+            decoded
+        }
+    };
+    let event_id = {
+        let id = header_str(&headers, HEADER_EVENT_ID);
+        if id.is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            id
+        }
+    };
+    let timestamp_ms = header_str(&headers, HEADER_TIMESTAMP_MS)
+        .parse::<u64>()
+        .unwrap_or_else(|_| now_millis());
+
+    let (self_id, peer_id_by_ip) = {
+        let snap = state.snapshot.read().await;
+        let self_id = snap
+            .self_node
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_default();
+        let peer_id = match remote.ip() {
+            std::net::IpAddr::V4(v4) => snap
+                .peers
+                .iter()
+                .find(|p| p.ipv4 == Some(v4))
+                .map(|p| p.id.clone()),
+            _ => None,
+        };
+        (self_id, peer_id)
+    };
+
+    if !self_id.is_empty() && origin_device_id == self_id {
+        return Ok(Json(ClipboardResponse::ignored("self_origin")));
+    }
+    if !sync_enabled {
+        return Ok(Json(ClipboardResponse::ignored("sync_disabled")));
+    }
+
+    {
+        let mut rt = state.runtime.lock().await;
+        if let Some(pid) = peer_id_by_ip {
+            rt.peer_backoff.remove(&pid);
+        }
+        if rt.last_hash.as_deref() == Some(actual_sha.as_str()) {
+            return Ok(Json(ClipboardResponse::ignored("duplicate")));
+        }
+        rt.last_hash = Some(actual_sha.clone());
+    }
+
+    let raw_bytes = body.to_vec();
+    let meta = persist_latest_image(
+        &state,
+        (
+            event_id,
+            origin_device_id,
+            origin_device_name.clone(),
+            timestamp_ms,
+            mime.clone(),
+            actual_sha.clone(),
+        ),
+        &raw_bytes,
+    )
+    .await;
+    {
+        let mut rt = state.runtime.lock().await;
+        rt.latest_image = Some(meta);
+    }
+
+    apply_remote_image_to_hook(&state, mime, raw_bytes, actual_sha, origin_device_name).await;
+    Ok(Json(ClipboardResponse::applied()))
+}
+
+pub async fn apply_remote_image_to_hook(
+    state: &DaemonState,
+    mime: String,
+    bytes: Vec<u8>,
+    sha256: String,
+    origin: String,
+) {
+    let size = bytes.len();
+    let image_id = Uuid::new_v4().to_string();
+    {
+        let mut guard = state.handoff_images.lock().await;
+        let now = Instant::now();
+        guard.retain(|_, item| now.duration_since(item.created_at) < HANDOFF_TTL);
+        while guard.len() >= MAX_HANDOFF_ENTRIES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        guard.insert(
+            image_id.clone(),
+            HandoffImage {
+                mime: mime.clone(),
+                bytes,
+                sha256: sha256.clone(),
+                origin: origin.clone(),
+                created_at: now,
+            },
+        );
+    }
+
+    let handoff_port = *state.handoff_port.read().await;
+    let msg = serde_json::json!({
+        "type": "apply_image",
+        "image_id": image_id,
+        "mime": mime,
+        "sha256": sha256,
+        "origin": origin,
+        "size": size,
+        "handoff_port": handoff_port,
+        "handoff_token": state.handoff_token,
+    })
+    .to_string();
+
+    let sent = {
+        let guard = state.hook_tx.read().await;
+        guard.as_ref().map(|tx| tx.send(msg).is_ok()).unwrap_or(false)
+    };
+
+    let preview = format_image_log(&mime, size);
+    if sent {
+        info!("dispatched remote image ({} bytes, {}) from {}", size, mime, origin);
+        add_log(state, "IN", &origin, &preview, true).await;
+    } else {
+        state.handoff_images.lock().await.remove(&image_id);
+        warn!("cannot apply remote image: LSPosed IPC bridge not connected");
+        add_log(state, "ERR", &origin, "LSPosed IPC bridge not connected", false).await;
+    }
+}
+
 pub async fn apply_remote_to_hook(state: &DaemonState, text: &str, origin: &str) {
     let msg = serde_json::json!({
         "type": "apply_clip",
@@ -335,7 +646,9 @@ async fn probe_online_peers(state: Arc<DaemonState>, peers: Vec<PeerInfo>) {
             let Some(ip) = peer.ipv4 else {
                 return (peer.id, false);
             };
-            let mut req = client.get(format!("http://{ip}:{port}/v1/info"));
+            let mut req = client
+                .get(format!("http://{ip}:{port}/v1/info"))
+                .timeout(Duration::from_secs(3));
             if !tok.is_empty() {
                 req = req.bearer_auth(&tok);
             }
@@ -439,6 +752,146 @@ pub async fn broadcast_text(state: Arc<DaemonState>, text: String) {
                         "ERR",
                         &peer.host_name,
                         &format!("HTTP {}", resp.status()),
+                        false,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    if err.is_connect() {
+                        let mut rt = state_clone.runtime.lock().await;
+                        rt.peer_backoff
+                            .insert(peer.id, Instant::now() + PEER_BACKOFF_DURATION);
+                    }
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+}
+
+pub async fn broadcast_image(state: Arc<DaemonState>, mime: String, bytes: Vec<u8>) {
+    if bytes.is_empty() {
+        return;
+    }
+
+    let need_refresh = {
+        let snap_empty = state.snapshot.read().await.self_node.is_none();
+        let last_ms = state.runtime.lock().await.last_status_refresh_ms;
+        snap_empty || now_millis().saturating_sub(last_ms) > 60_000
+    };
+    if need_refresh && !state.allow_loopback_for_tests {
+        refresh_tailscale_status(Arc::clone(&state), false).await;
+    }
+
+    let (cfg, self_node, targets) = {
+        let cfg = state.config.read().await.clone();
+        let snap = state.snapshot.read().await;
+        let self_node = snap.self_node.clone();
+        let targets = snap.filter_sync_targets(&cfg);
+        (cfg, self_node, targets)
+    };
+
+    if !cfg.sync_enabled || bytes.len() > cfg.max_image_bytes {
+        return;
+    }
+    let Some(self_node) = self_node else {
+        debug!("skipping image broadcast: Tailscale self node unavailable");
+        return;
+    };
+
+    let sha256 = sha256_hex_bytes(&bytes);
+    let now_ms = now_millis();
+    let event_id = Uuid::new_v4().to_string();
+
+    let already_synced = {
+        let mut rt = state.runtime.lock().await;
+        if rt.last_hash.as_deref() == Some(sha256.as_str()) {
+            true
+        } else {
+            rt.last_hash = Some(sha256.clone());
+            false
+        }
+    };
+    if already_synced {
+        return;
+    }
+
+    let meta = persist_latest_image(
+        &state,
+        (
+            event_id.clone(),
+            self_node.id.clone(),
+            self_node.host_name.clone(),
+            now_ms,
+            mime.clone(),
+            sha256.clone(),
+        ),
+        &bytes,
+    )
+    .await;
+
+    let active_targets: Vec<PeerInfo> = {
+        let mut rt = state.runtime.lock().await;
+        rt.latest_image = Some(meta);
+
+        let now = Instant::now();
+        rt.peer_backoff.retain(|_, until| *until > now);
+        targets
+            .into_iter()
+            .filter(|p| !rt.peer_backoff.contains_key(&p.id))
+            .collect()
+    };
+
+    if active_targets.is_empty() {
+        return;
+    }
+
+    let size = bytes.len();
+    let encoded_name = percent_encode_header(&self_node.host_name);
+    let shared_bytes = Bytes::from(bytes);
+    let preview = format_image_log(&mime, size);
+    let mut handles = Vec::with_capacity(active_targets.len());
+
+    for peer in active_targets {
+        let Some(ipv4) = peer.ipv4 else { continue };
+        let url = format!("http://{ipv4}:{}/v1/clipboard/image", cfg.port);
+        let client = state.http_client.clone();
+        let token = cfg.token.clone();
+        let state_clone = Arc::clone(&state);
+        let mime_c = mime.clone();
+        let event_id_c = event_id.clone();
+        let self_id_c = self_node.id.clone();
+        let enc_name_c = encoded_name.clone();
+        let sha_c = sha256.clone();
+        let body_c = shared_bytes.clone();
+        let preview_c = preview.clone();
+
+        handles.push(tokio::spawn(async move {
+            let mut req = client
+                .post(&url)
+                .header(header::CONTENT_TYPE, &mime_c)
+                .header(HEADER_EVENT_ID, &event_id_c)
+                .header(HEADER_ORIGIN_DEVICE_ID, &self_id_c)
+                .header(HEADER_ORIGIN_DEVICE_NAME, &enc_name_c)
+                .header(HEADER_TIMESTAMP_MS, now_ms.to_string())
+                .header(HEADER_SHA256, &sha_c)
+                .body(body_c);
+            if !token.is_empty() {
+                req = req.bearer_auth(&token);
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    add_log(&state_clone, "OUT", &peer.host_name, &preview_c, true).await;
+                }
+                Ok(resp) => {
+                    add_log(
+                        &state_clone,
+                        "ERR",
+                        &peer.host_name,
+                        &format!("HTTP {} (image)", resp.status()),
                         false,
                     )
                     .await;
@@ -667,5 +1120,90 @@ mod tests {
             .unwrap();
         assert_eq!(dup.status, "ignored");
         assert_eq!(dup.reason.as_deref(), Some("duplicate"));
+    }
+
+    #[tokio::test]
+    async fn tailnet_image_endpoint_stores_handoff_and_latest() {
+        let data_dir = std::env::temp_dir().join(format!("tc_img_test_{}", Uuid::new_v4()));
+        let (rebind_tx, _rebind_rx) = mpsc::unbounded_channel();
+        let mut cfg = DaemonConfig::default();
+        cfg.token = "tok".to_string();
+        let state = Arc::new(DaemonState::new(data_dir.clone(), cfg, rebind_tx, true));
+        *state.handoff_port.write().await = 44556;
+        {
+            let mut snap = state.snapshot.write().await;
+            snap.self_node = Some(SelfInfo {
+                id: "android-self".to_string(),
+                host_name: "TB522FU".to_string(),
+                user_id: 99,
+                ipv4: Some(Ipv4Addr::new(100, 108, 80, 84)),
+            });
+            snap.peers = vec![PeerInfo {
+                id: "win-1".to_string(),
+                host_name: "DESKTOP".to_string(),
+                os: "windows".to_string(),
+                user_id: 99,
+                online: true,
+                ipv4: Some(Ipv4Addr::new(100, 102, 238, 116)),
+            }];
+        }
+
+        let (hook_tx, mut hook_rx) = mpsc::unbounded_channel();
+        *state.hook_tx.write().await = Some(hook_tx);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_tailnet_router(Arc::clone(&state));
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let img_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6];
+        let sha = sha256_hex_bytes(&img_bytes);
+        let client = reqwest::Client::new();
+
+        let resp: ClipboardResponse = client
+            .post(format!("http://{addr}/v1/clipboard/image"))
+            .bearer_auth("tok")
+            .header(header::CONTENT_TYPE, "image/png")
+            .header(HEADER_EVENT_ID, "evt-img-1")
+            .header(HEADER_ORIGIN_DEVICE_ID, "win-1")
+            .header(HEADER_ORIGIN_DEVICE_NAME, "DESKTOP")
+            .header(HEADER_TIMESTAMP_MS, "1733292000000")
+            .header(HEADER_SHA256, &sha)
+            .body(img_bytes.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp.status, "applied");
+
+        let pushed = hook_rx.recv().await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&pushed).unwrap();
+        assert_eq!(parsed["type"], "apply_image");
+        assert_eq!(parsed["sha256"], sha);
+        assert_eq!(parsed["handoff_port"], 44556);
+        assert_eq!(parsed["handoff_token"], state.handoff_token);
+
+        let image_id = parsed["image_id"].as_str().unwrap();
+        assert!(state.handoff_images.lock().await.contains_key(image_id));
+
+        let latest = client
+            .get(format!("http://{addr}/v1/clipboard/image/latest"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(latest.status(), reqwest::StatusCode::OK);
+        assert_eq!(latest.bytes().await.unwrap().as_ref(), img_bytes.as_slice());
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

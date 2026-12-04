@@ -2,8 +2,11 @@ package com.tailconnector.app.xposed
 
 import android.content.ClipData
 import android.content.ClipDescription
+import android.content.Context
+import android.content.Intent
 import android.os.Binder
 import android.os.Build
+import android.os.UserHandle
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XC_MethodReplacement
@@ -17,6 +20,7 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -24,6 +28,10 @@ class ClipboardHookEntry : IXposedHookLoadPackage {
 
     companion object {
         private const val TARGET_PACKAGE = "com.tailconnector.app"
+        private const val IMAGE_SYNC_RECEIVER = "com.tailconnector.app.clipboard.ImageSyncReceiver"
+        private const val ACTION_REMOTE_IMAGE_RECEIVED = "com.tailconnector.app.action.REMOTE_IMAGE_RECEIVED"
+        private const val ACTION_LOCAL_IMAGE_COPIED = "com.tailconnector.app.action.LOCAL_IMAGE_COPIED"
+        private const val EXTRA_FROM_REMOTE = "com.tailconnector.from_remote"
         private const val TAG = "TailConnector-Xposed"
         private const val IPC_HOST = "127.0.0.1"
         private const val IPC_PORT = 19877
@@ -40,7 +48,22 @@ class ClipboardHookEntry : IXposedHookLoadPackage {
     @Volatile
     private var activeWriter: BufferedWriter? = null
 
+    @Volatile
+    private var handoffPort: Int = 0
+
+    @Volatile
+    private var handoffToken: String = ""
+
+    @Volatile
+    private var lastLocalImageUri: String = ""
+
+    @Volatile
+    private var lastLocalImageAtMs: Long = 0L
+
     private val reconnectWakeLock = Object()
+    private val broadcastExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "TailConnector-Broadcast").apply { isDaemon = true }
+    }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName == TARGET_PACKAGE) {
@@ -89,15 +112,14 @@ class ClipboardHookEntry : IXposedHookLoadPackage {
                 }
             )
 
-            // Fallback mode support: allow TailConnector app background clipboard access
+            // Fallback mode & image handoff support: allow TailConnector app background clipboard access
             XposedBridge.hookAllMethods(
                 serviceClass,
                 "clipboardAccessAllowed",
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val args = param.args ?: return
-                        val pkg = args.getOrNull(1) as? String
-                        if (pkg == TARGET_PACKAGE) {
+                        if (args.any { it == TARGET_PACKAGE }) {
                             param.result = true
                         }
                     }
@@ -111,8 +133,7 @@ class ClipboardHookEntry : IXposedHookLoadPackage {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val args = param.args ?: return
-                        val pkg = args.getOrNull(0) as? String
-                        if (pkg == TARGET_PACKAGE) {
+                        if (args.any { it == TARGET_PACKAGE }) {
                             param.result = null
                         }
                     }
@@ -137,12 +158,24 @@ class ClipboardHookEntry : IXposedHookLoadPackage {
 
                         val clip = args[1] as ClipData
                         if (clip.itemCount == 0) return
-                        val text = clip.getItemAt(0).text?.toString()
-                        if (text.isNullOrEmpty()) return
+
+                        val sourcePkg = args.firstOrNull { it is String } as? String
+                        if (sourcePkg == TARGET_PACKAGE && isFromRemoteClip(clip.description)) {
+                            return
+                        }
 
                         val sensitive = isSensitiveClip(clip.description)
-                        val sourcePkg = args.firstOrNull { it is String } as? String
-                        enqueueLocalClip(text, sensitive, sourcePkg)
+                        val item = clip.getItemAt(0)
+                        val text = item.text?.toString()
+                        if (!text.isNullOrEmpty()) {
+                            enqueueLocalClip(text, sensitive, sourcePkg)
+                            return
+                        }
+
+                        val uri = item.uri
+                        if (uri != null && isImageClip(clip.description)) {
+                            dispatchLocalImageCopied(uri.toString(), sensitive, sourcePkg)
+                        }
                     }
                 }
             )
@@ -151,6 +184,21 @@ class ClipboardHookEntry : IXposedHookLoadPackage {
         } catch (t: Throwable) {
             XposedBridge.log("$TAG: ClipboardService hook failed: ${t.message}")
         }
+    }
+
+    private fun isFromRemoteClip(description: ClipDescription?): Boolean {
+        val extras = description?.extras ?: return false
+        return extras.getBoolean(EXTRA_FROM_REMOTE, false)
+    }
+
+    private fun isImageClip(description: ClipDescription?): Boolean {
+        if (description == null) return false
+        for (i in 0 until description.mimeTypeCount) {
+            if (description.getMimeType(i).startsWith("image/", ignoreCase = true)) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun isSensitiveClip(description: ClipDescription?): Boolean {
@@ -238,6 +286,8 @@ class ClipboardHookEntry : IXposedHookLoadPackage {
                 } catch (_: Throwable) {
                 } finally {
                     activeWriter = null
+                    handoffPort = 0
+                    handoffToken = ""
                     try {
                         socket?.close()
                     } catch (_: Throwable) {
@@ -262,14 +312,101 @@ class ClipboardHookEntry : IXposedHookLoadPackage {
     private fun handleDaemonLine(line: String) {
         try {
             val obj = JSONObject(line)
-            if (obj.optString("type") == "apply_clip") {
-                val text = obj.optString("text", "")
-                if (text.isNotEmpty()) {
-                    applyRemoteClip(text)
+            when (obj.optString("type")) {
+                "hello_ack" -> {
+                    handoffPort = obj.optInt("handoff_port", 0)
+                    handoffToken = obj.optString("handoff_token", "")
+                }
+                "apply_clip" -> {
+                    val text = obj.optString("text", "")
+                    if (text.isNotEmpty()) {
+                        applyRemoteClip(text)
+                    }
+                }
+                "apply_image" -> {
+                    val imageId = obj.optString("image_id", "")
+                    val mime = obj.optString("mime", "")
+                    val sha256 = obj.optString("sha256", "")
+                    val origin = obj.optString("origin", "")
+                    val size = obj.optInt("size", 0)
+                    val port = obj.optInt("handoff_port", handoffPort)
+                    val token = obj.optString("handoff_token", handoffToken)
+                    if (imageId.isNotEmpty() && port > 0 && token.isNotEmpty()) {
+                        val intent = Intent(ACTION_REMOTE_IMAGE_RECEIVED).apply {
+                            putExtra("image_id", imageId)
+                            putExtra("mime", mime)
+                            putExtra("sha256", sha256)
+                            putExtra("origin", origin)
+                            putExtra("size", size)
+                            putExtra("handoff_port", port)
+                            putExtra("handoff_token", token)
+                        }
+                        broadcastExecutor.execute {
+                            sendExplicitBroadcastToApp(intent)
+                        }
+                    }
                 }
             }
         } catch (t: Throwable) {
             XposedBridge.log("$TAG: failed to parse daemon message: ${t.message}")
+        }
+    }
+
+    private fun dispatchLocalImageCopied(uriStr: String, sensitive: Boolean, sourcePkg: String?) {
+        val port = handoffPort
+        val token = handoffToken
+        if (port <= 0 || token.isEmpty()) return
+
+        val now = System.currentTimeMillis()
+        if (uriStr == lastLocalImageUri && now - lastLocalImageAtMs < 300L) {
+            return
+        }
+        lastLocalImageUri = uriStr
+        lastLocalImageAtMs = now
+
+        val intent = Intent(ACTION_LOCAL_IMAGE_COPIED).apply {
+            putExtra("handoff_port", port)
+            putExtra("handoff_token", token)
+            putExtra("sensitive", sensitive)
+            if (sourcePkg != null) putExtra("source_pkg", sourcePkg)
+        }
+        broadcastExecutor.execute {
+            // Yield briefly so ClipboardService releases mLock before ImageSyncReceiver queries primaryClip.
+            try {
+                Thread.sleep(40)
+            } catch (_: InterruptedException) {
+            }
+            sendExplicitBroadcastToApp(intent)
+        }
+    }
+
+    private fun sendExplicitBroadcastToApp(intent: Intent) {
+        val svc = serviceInstance ?: return
+        val ctx = try {
+            (XposedHelpers.callMethod(svc, "getContext") as? Context)
+                ?: (XposedHelpers.getObjectField(svc, "mContext") as? Context)
+        } catch (_: Throwable) {
+            try {
+                XposedHelpers.getObjectField(svc, "mContext") as? Context
+            } catch (_: Throwable) {
+                null
+            }
+        } ?: return
+
+        intent.setClassName(TARGET_PACKAGE, IMAGE_SYNC_RECEIVER)
+        intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES or Intent.FLAG_RECEIVER_FOREGROUND)
+
+        val token = Binder.clearCallingIdentity()
+        try {
+            try {
+                XposedHelpers.callMethod(ctx, "sendBroadcastAsUser", intent, UserHandle.getUserHandleForUid(0))
+            } catch (_: Throwable) {
+                ctx.sendBroadcast(intent)
+            }
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG: failed to send image broadcast to app: ${t.message}")
+        } finally {
+            Binder.restoreCallingIdentity(token)
         }
     }
 

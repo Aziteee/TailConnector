@@ -8,7 +8,7 @@ mod sync;
 mod tailscale;
 mod tray;
 
-use crate::clipboard_win::{ClipboardWindow, RemoteClipApplier};
+use crate::clipboard_win::{ClipboardWindow, LocalWinClip, RemoteClipApplier};
 use crate::config::{default_app_dir, default_config_path, load_or_create_at, save_at};
 use crate::sync::{
     clear_peer_backoff, run_http_server_supervisor, run_local_clipboard_broadcaster, AppState,
@@ -65,7 +65,7 @@ fn main() {
     let applier = Arc::new(RemoteClipApplier::new());
     let state = Arc::new(AppState::new(cfg.clone(), applier.clone(), false));
 
-    let (local_clip_tx, local_clip_rx) = mpsc::unbounded_channel::<String>();
+    let (local_clip_tx, local_clip_rx) = mpsc::unbounded_channel::<LocalWinClip>();
     let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel::<()>();
     let (rebind_tx, rebind_rx) = mpsc::unbounded_channel::<()>();
 

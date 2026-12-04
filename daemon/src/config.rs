@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_PORT: u16 = 19876;
 pub const DEFAULT_IPC_PORT: u16 = 19877;
 pub const DEFAULT_MAX_TEXT_BYTES: usize = 1_048_576;
+pub const DEFAULT_MAX_IMAGE_BYTES: usize = 15_728_640;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -15,6 +16,7 @@ pub struct DaemonConfig {
     pub sync_enabled: bool,
     pub respect_sensitive: bool,
     pub max_text_bytes: usize,
+    pub max_image_bytes: usize,
     pub tailscale_socket: String,
     pub ignored_devices: Vec<String>,
 }
@@ -28,6 +30,7 @@ impl Default for DaemonConfig {
             sync_enabled: true,
             respect_sensitive: true,
             max_text_bytes: DEFAULT_MAX_TEXT_BYTES,
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             tailscale_socket: String::new(),
             ignored_devices: Vec::new(),
         }
@@ -83,6 +86,7 @@ mod tests {
             sync_enabled: false,
             respect_sensitive: false,
             max_text_bytes: 4096,
+            max_image_bytes: 8_388_608,
             tailscale_socket: "/data/adb/shellscaled/run/tailscaled.sock".to_string(),
             ignored_devices: vec!["armbian-router".to_string()],
         };

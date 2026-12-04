@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PORT: u16 = 19876;
 pub const DEFAULT_MAX_TEXT_BYTES: usize = 1_048_576;
+pub const DEFAULT_MAX_IMAGE_BYTES: usize = 15_728_640;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -11,6 +12,7 @@ pub struct Config {
     pub port: u16,
     pub token: String,
     pub max_text_bytes: usize,
+    pub max_image_bytes: usize,
     pub respect_sensitive: bool,
     pub sync_enabled: bool,
     pub allow_devices: Vec<String>,
@@ -23,6 +25,7 @@ impl Default for Config {
             port: DEFAULT_PORT,
             token: String::new(),
             max_text_bytes: DEFAULT_MAX_TEXT_BYTES,
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             respect_sensitive: true,
             sync_enabled: true,
             allow_devices: Vec::new(),
@@ -86,6 +89,7 @@ mod tests {
             port: 21000,
             token: "abc123".to_string(),
             max_text_bytes: 2048,
+            max_image_bytes: 8_388_608,
             respect_sensitive: false,
             sync_enabled: false,
             allow_devices: vec!["lenovo-tb522fu".to_string()],

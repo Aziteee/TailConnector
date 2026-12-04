@@ -14,6 +14,7 @@ data class AppSettings(
     val startOnBoot: Boolean = true,
     val customSocketPath: String = "",
     val maxTextBytes: Int = DEFAULT_MAX_TEXT_BYTES,
+    val maxImageBytes: Int = DEFAULT_MAX_IMAGE_BYTES,
     val ignoredDeviceIds: Set<String> = emptySet()
 )
 
@@ -32,6 +33,7 @@ class SettingsStore(context: Context) {
         startOnBoot = prefs.getBoolean(KEY_START_ON_BOOT, true),
         customSocketPath = prefs.getString(KEY_CUSTOM_SOCKET_PATH, "") ?: "",
         maxTextBytes = prefs.getInt(KEY_MAX_TEXT_BYTES, DEFAULT_MAX_TEXT_BYTES),
+        maxImageBytes = prefs.getInt(KEY_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGE_BYTES),
         ignoredDeviceIds = prefs.getStringSet(KEY_IGNORED_DEVICES, emptySet())?.toSet() ?: emptySet()
     )
 
@@ -45,6 +47,7 @@ class SettingsStore(context: Context) {
             .putBoolean(KEY_START_ON_BOOT, updated.startOnBoot)
             .putString(KEY_CUSTOM_SOCKET_PATH, updated.customSocketPath)
             .putInt(KEY_MAX_TEXT_BYTES, updated.maxTextBytes)
+            .putInt(KEY_MAX_IMAGE_BYTES, updated.maxImageBytes)
             .putStringSet(KEY_IGNORED_DEVICES, updated.ignoredDeviceIds)
             .apply()
         _settings.value = updated
@@ -68,6 +71,7 @@ class SettingsStore(context: Context) {
         private const val KEY_START_ON_BOOT = "start_on_boot"
         private const val KEY_CUSTOM_SOCKET_PATH = "custom_socket_path"
         private const val KEY_MAX_TEXT_BYTES = "max_text_bytes"
+        private const val KEY_MAX_IMAGE_BYTES = "max_image_bytes"
         private const val KEY_IGNORED_DEVICES = "ignored_devices"
     }
 }

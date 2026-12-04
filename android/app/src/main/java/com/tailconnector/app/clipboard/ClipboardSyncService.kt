@@ -22,11 +22,20 @@ import com.tailconnector.app.TailConnectorApp
 import com.tailconnector.app.data.CONTENT_TYPE_TEXT
 import com.tailconnector.app.data.ClipboardPayload
 import com.tailconnector.app.data.ClipboardResponse
+import com.tailconnector.app.data.DEFAULT_MAX_IMAGE_BYTES
 import com.tailconnector.app.data.DeviceInfo
+import com.tailconnector.app.data.HEADER_EVENT_ID
+import com.tailconnector.app.data.HEADER_ORIGIN_DEVICE_ID
+import com.tailconnector.app.data.HEADER_ORIGIN_DEVICE_NAME
+import com.tailconnector.app.data.HEADER_SHA256
+import com.tailconnector.app.data.HEADER_TIMESTAMP_MS
 import com.tailconnector.app.data.PROTOCOL_VERSION
 import com.tailconnector.app.data.SyncLogEntry
 import com.tailconnector.app.data.TailscalePeer
 import com.tailconnector.app.data.constantTimeEquals
+import com.tailconnector.app.data.normalizeImageMime
+import com.tailconnector.app.data.percentDecodeHeader
+import com.tailconnector.app.data.percentEncodeHeader
 import com.tailconnector.app.data.sha256Hex
 import com.tailconnector.app.ui.MainActivity
 import io.ktor.http.ContentType
@@ -38,12 +47,16 @@ import io.ktor.server.cio.CIOApplicationEngine
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.plugins.origin
 import io.ktor.server.request.header
+import io.ktor.server.request.receiveChannel
 import io.ktor.server.request.receiveText
+import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
+import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,15 +77,30 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ClipboardSyncService : Service() {
 
+    private data class LatestImageRecord(
+        val eventId: String,
+        val originDeviceId: String,
+        val originDeviceName: String,
+        val timestampMs: Long,
+        val contentType: String,
+        val sha256: String,
+        val file: File
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
     private val dedupState = SyncDedupState()
     private val isApplyingRemote = AtomicBoolean(false)
+    @Volatile
+    private var latestImageRecord: LatestImageRecord? = null
 
     private lateinit var clipboardManager: ClipboardManager
     private var connectivityManager: ConnectivityManager? = null
@@ -87,8 +115,9 @@ class ClipboardSyncService : Service() {
 
     private val okHttpClient = OkHttpClient.Builder()
         .connectTimeout(1500, TimeUnit.MILLISECONDS)
-        .callTimeout(5000, TimeUnit.MILLISECONDS)
-        .readTimeout(5000, TimeUnit.MILLISECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -103,17 +132,29 @@ class ClipboardSyncService : Service() {
             null
         } ?: return@OnPrimaryClipChangedListener
 
+        if (ClipboardImageHelper.isFromRemoteClip(clip.description)) {
+            return@OnPrimaryClipChangedListener
+        }
         if (settings.respectSensitive && isSensitiveClip(clip.description)) {
             return@OnPrimaryClipChangedListener
         }
 
-        val text = extractPlainTextOnly(clip) ?: return@OnPrimaryClipChangedListener
-        if (text.isEmpty()) return@OnPrimaryClipChangedListener
+        val text = extractPlainTextOnly(clip)
+        if (!text.isNullOrEmpty()) {
+            debounceJob?.cancel()
+            debounceJob = scope.launch {
+                delay(150)
+                broadcastText(text)
+            }
+            return@OnPrimaryClipChangedListener
+        }
 
-        debounceJob?.cancel()
-        debounceJob = scope.launch {
-            delay(150)
-            broadcastText(text)
+        if (ClipboardImageHelper.hasImageUri(this, clip)) {
+            debounceJob?.cancel()
+            debounceJob = scope.launch {
+                delay(150)
+                broadcastImage(clip)
+            }
         }
     }
 
@@ -238,7 +279,7 @@ class ClipboardSyncService : Service() {
                             deviceName = snap.selfName.ifBlank { Build.MODEL },
                             os = "android",
                             appVersion = BuildConfig.VERSION_NAME,
-                            capabilities = listOf("text")
+                            capabilities = listOf("text", "image")
                         )
                         call.respondText(json.encodeToString(info), ContentType.Application.Json)
                     }
@@ -308,6 +349,101 @@ class ClipboardSyncService : Service() {
                             }
                         }
                     }
+
+                    get("/v1/clipboard/image/latest") {
+                        if (!authorizeCall(call)) return@get
+                        val record = latestImageRecord
+                        if (record == null || !record.file.exists()) {
+                            call.respond(HttpStatusCode.NoContent)
+                            return@get
+                        }
+                        val bytes = record.file.readBytes()
+                        call.response.header(HEADER_EVENT_ID, record.eventId)
+                        call.response.header(HEADER_ORIGIN_DEVICE_ID, record.originDeviceId)
+                        call.response.header(HEADER_ORIGIN_DEVICE_NAME, percentEncodeHeader(record.originDeviceName))
+                        call.response.header(HEADER_TIMESTAMP_MS, record.timestampMs.toString())
+                        call.response.header(HEADER_SHA256, record.sha256)
+                        call.respondBytes(bytes, ContentType.parse(record.contentType), HttpStatusCode.OK)
+                    }
+
+                    post("/v1/clipboard/image") {
+                        if (!authorizeCall(call)) return@post
+                        val settings = TailConnectorApp.instance.settingsStore.settings.value
+                        val maxImageBytes = settings.maxImageBytes.takeIf { it > 0 } ?: DEFAULT_MAX_IMAGE_BYTES
+                        val mime = normalizeImageMime(call.request.header("Content-Type"))
+                        if (mime == null) {
+                            call.respond(HttpStatusCode.BadRequest)
+                            return@post
+                        }
+
+                        val bodyBytes = readBodyBounded(call, maxImageBytes)
+                        if (bodyBytes == null) {
+                            call.respond(HttpStatusCode.PayloadTooLarge)
+                            return@post
+                        }
+                        if (bodyBytes.isEmpty()) {
+                            call.respond(HttpStatusCode.BadRequest)
+                            return@post
+                        }
+
+                        val expectedSha = call.request.header(HEADER_SHA256)?.trim()?.lowercase().orEmpty()
+                        val actualSha = sha256Hex(bodyBytes)
+                        if (expectedSha.isEmpty() || expectedSha != actualSha) {
+                            call.respond(HttpStatusCode.BadRequest)
+                            return@post
+                        }
+
+                        val originDeviceId = call.request.header(HEADER_ORIGIN_DEVICE_ID)?.trim().orEmpty()
+                        val originDeviceName = percentDecodeHeader(
+                            call.request.header(HEADER_ORIGIN_DEVICE_NAME)?.trim().orEmpty()
+                        ).ifBlank { "peer" }
+                        val eventId = call.request.header(HEADER_EVENT_ID)?.trim()?.ifBlank { null }
+                            ?: UUID.randomUUID().toString()
+                        val timestampMs = call.request.header(HEADER_TIMESTAMP_MS)?.trim()?.toLongOrNull()
+                            ?: System.currentTimeMillis()
+
+                        val snap = TailConnectorApp.instance.tailscaleRepository.snapshot.value
+                        val remoteIp = call.request.origin.remoteHost
+                        snap.peers.firstOrNull { it.ipv4 == remoteIp }?.let {
+                            dedupState.clearPeerBackoff(it.id)
+                        }
+
+                        when (val decision = dedupState.onIncomingHash(
+                            sha256 = actualSha,
+                            originDeviceId = originDeviceId,
+                            selfId = snap.selfId,
+                            syncEnabled = settings.syncEnabled
+                        )) {
+                            is SyncDedupState.IncomingDecision.Ignored -> {
+                                call.respondText(
+                                    json.encodeToString(ClipboardResponse.ignored(decision.reason)),
+                                    ContentType.Application.Json
+                                )
+                            }
+                            SyncDedupState.IncomingDecision.Apply -> {
+                                val cachedFile = ClipboardImageHelper.saveImageToCache(
+                                    this@ClipboardSyncService,
+                                    bodyBytes,
+                                    mime,
+                                    actualSha
+                                )
+                                latestImageRecord = LatestImageRecord(
+                                    eventId = eventId,
+                                    originDeviceId = originDeviceId,
+                                    originDeviceName = originDeviceName,
+                                    timestampMs = timestampMs,
+                                    contentType = mime,
+                                    sha256 = actualSha,
+                                    file = cachedFile
+                                )
+                                applyRemoteImage(cachedFile, mime, actualSha, originDeviceName, bodyBytes.size)
+                                call.respondText(
+                                    json.encodeToString(ClipboardResponse.applied()),
+                                    ContentType.Application.Json
+                                )
+                            }
+                        }
+                    }
                 }
             }
             engine.start(wait = false)
@@ -364,6 +500,134 @@ class ClipboardSyncService : Service() {
                 }
             }
         }
+    }
+
+    private fun applyRemoteImage(
+        file: File,
+        mime: String,
+        sha256: String,
+        originDeviceName: String,
+        sizeBytes: Int
+    ) {
+        scope.launch(Dispatchers.Main) {
+            isApplyingRemote.set(true)
+            try {
+                ClipboardImageHelper.writeImageToClipboard(
+                    context = this@ClipboardSyncService,
+                    file = file,
+                    mime = mime,
+                    fromRemote = true
+                )
+                addLog("IN", originDeviceName, ClipboardImageHelper.formatImageLog(mime, sizeBytes), true)
+            } catch (t: Throwable) {
+                addLog("ERR", originDeviceName, "Failed to write image clip: ${t.message}", false)
+            } finally {
+                scope.launch(Dispatchers.Main) {
+                    delay(350)
+                    isApplyingRemote.set(false)
+                }
+            }
+        }
+        ImageNotificationHelper.showSyncedImageNotification(
+            context = this@ClipboardSyncService,
+            file = file,
+            mime = mime,
+            sha256 = sha256,
+            origin = originDeviceName
+        )
+    }
+
+    private suspend fun readBodyBounded(call: ApplicationCall, maxBytes: Int): ByteArray? {
+        val channel = call.receiveChannel()
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val n = channel.readAvailable(buf, 0, buf.size)
+            if (n < 0) break
+            if (n == 0) continue
+            total += n
+            if (total > maxBytes) {
+                return null
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    suspend fun broadcastImage(clip: ClipData) {
+        val app = TailConnectorApp.instance
+        val settings = app.settingsStore.settings.value
+        if (!settings.syncEnabled) return
+        val maxBytes = settings.maxImageBytes.takeIf { it > 0 } ?: DEFAULT_MAX_IMAGE_BYTES
+        val extracted = ClipboardImageHelper.readImageFromClip(this, clip, maxBytes) ?: return
+
+        var snap = app.tailscaleRepository.snapshot.value
+        if (snap.selfId.isBlank() || System.currentTimeMillis() - lastStatusRefreshMs > 60_000L) {
+            refreshAndEnsureServer(probePeers = false)
+            snap = app.tailscaleRepository.snapshot.value
+        }
+        if (snap.selfId.isBlank()) return
+        if (!dedupState.shouldBroadcastLocalHash(extracted.sha256)) return
+
+        val selfName = snap.selfName.ifBlank { Build.MODEL }
+        val nowMs = System.currentTimeMillis()
+        val eventId = UUID.randomUUID().toString()
+        val cachedFile = ClipboardImageHelper.saveImageToCache(
+            this,
+            extracted.bytes,
+            extracted.mime,
+            extracted.sha256
+        )
+        latestImageRecord = LatestImageRecord(
+            eventId = eventId,
+            originDeviceId = snap.selfId,
+            originDeviceName = selfName,
+            timestampMs = nowMs,
+            contentType = extracted.mime,
+            sha256 = extracted.sha256,
+            file = cachedFile
+        )
+
+        val targets = snap.sameUserPeers().filter { peer ->
+            peer.online &&
+                !peer.ipv4.isNullOrBlank() &&
+                !settings.ignoredDeviceIds.contains(peer.id) &&
+                !dedupState.isPeerBackedOff(peer.id)
+        }
+        if (targets.isEmpty()) return
+
+        val mediaType = extracted.mime.toMediaType()
+        val encodedName = percentEncodeHeader(selfName)
+        val logPreview = ClipboardImageHelper.formatImageLog(extracted.mime, extracted.bytes.size)
+
+        targets.map { peer ->
+            scope.async {
+                val ipv4 = peer.ipv4 ?: return@async
+                val reqBuilder = Request.Builder()
+                    .url("http://$ipv4:${settings.port}/v1/clipboard/image")
+                    .header(HEADER_EVENT_ID, eventId)
+                    .header(HEADER_ORIGIN_DEVICE_ID, snap.selfId)
+                    .header(HEADER_ORIGIN_DEVICE_NAME, encodedName)
+                    .header(HEADER_TIMESTAMP_MS, nowMs.toString())
+                    .header(HEADER_SHA256, extracted.sha256)
+                    .post(extracted.bytes.toRequestBody(mediaType))
+                if (settings.token.isNotEmpty()) {
+                    reqBuilder.header("Authorization", "Bearer ${settings.token}")
+                }
+                try {
+                    okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            addLog("OUT", peer.hostName, logPreview, true)
+                        } else {
+                            addLog("ERR", peer.hostName, "HTTP ${resp.code} (image)", false)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    dedupState.markPeerBackoff(peer.id)
+                }
+            }
+        }.awaitAll()
     }
 
     suspend fun broadcastText(text: String) {
