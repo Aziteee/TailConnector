@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">TailConnector</string>
+    <string name="xposed_description">Allow TailConnector background clipboard read/write access on Android 10+</string>
+</resources>

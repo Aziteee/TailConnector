@@ -1,0 +1,15 @@
+# Rust build artifacts
+windows/target/
+daemon/target/
+
+# Android / Gradle build & local files
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+
+# KernelSU packaged output & logs
+ksu-module/dist/
+*.log
