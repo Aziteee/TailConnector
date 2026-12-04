@@ -144,6 +144,75 @@ data class SyncLogEntry(
     val ok: Boolean
 )
 
+@Serializable
+data class DaemonModuleState(
+    val installed: Boolean = false,
+    val enabled: Boolean = false,
+    val pendingReboot: Boolean = false,
+    val running: Boolean = false,
+    val pid: Int = 0,
+    val ksuAvailable: Boolean = false,
+    val moduleVersion: String = ""
+) {
+    val shouldUseAppFallback: Boolean
+        get() = !(installed && enabled)
+}
+
+@Serializable
+data class DaemonConfigDto(
+    @SerialName("port") val port: Int = DEFAULT_PORT,
+    @SerialName("ipc_port") val ipcPort: Int = 19877,
+    @SerialName("token") val token: String = "",
+    @SerialName("sync_enabled") val syncEnabled: Boolean = true,
+    @SerialName("respect_sensitive") val respectSensitive: Boolean = true,
+    @SerialName("max_text_bytes") val maxTextBytes: Int = DEFAULT_MAX_TEXT_BYTES,
+    @SerialName("tailscale_socket") val tailscaleSocket: String = "",
+    @SerialName("ignored_devices") val ignoredDevices: List<String> = emptyList()
+)
+
+@Serializable
+data class DaemonPeerDto(
+    @SerialName("id") val id: String = "",
+    @SerialName("host_name") val hostName: String = "",
+    @SerialName("os") val os: String = "",
+    @SerialName("ipv4") val ipv4: String? = null,
+    @SerialName("online") val online: Boolean = false
+)
+
+@Serializable
+data class DaemonLogEntry(
+    @SerialName("timestamp_ms") val timestampMs: Long = 0L,
+    @SerialName("direction") val direction: String = "",
+    @SerialName("peer_name") val peerName: String = "",
+    @SerialName("preview") val preview: String = "",
+    @SerialName("ok") val ok: Boolean = true
+)
+
+@Serializable
+data class DaemonStatusResponse(
+    @SerialName("running") val running: Boolean = false,
+    @SerialName("pid") val pid: Int = 0,
+    @SerialName("version") val version: String = "",
+    @SerialName("bound_address") val boundAddress: String? = null,
+    @SerialName("hook_connected") val hookConnected: Boolean = false,
+    @SerialName("tailscale_socket") val tailscaleSocket: String? = null,
+    @SerialName("backend_state") val backendState: String = "",
+    @SerialName("self_id") val selfId: String = "",
+    @SerialName("self_name") val selfName: String = "",
+    @SerialName("self_ipv4") val selfIpv4: String? = null,
+    @SerialName("last_error") val lastError: String? = null,
+    @SerialName("config") val config: DaemonConfigDto = DaemonConfigDto(),
+    @SerialName("peers") val peers: List<DaemonPeerDto> = emptyList(),
+    @SerialName("peer_reachable") val peerReachable: Map<String, Boolean> = emptyMap(),
+    @SerialName("logs") val logs: List<DaemonLogEntry> = emptyList()
+)
+
+@Serializable
+data class ActionResultDto(
+    val ok: Boolean = false,
+    val output: String = ""
+)
+
 fun sha256Hex(text: String): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
     return digest.joinToString("") { "%02x".format(it) }

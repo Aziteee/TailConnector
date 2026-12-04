@@ -17,4 +17,11 @@ interface ITailscaleBridge {
         ITransferCallback callback
     );
     void cancelTransfer(String transferId);
+
+    // KernelSU Native Daemon control & module management
+    String getDaemonModuleState();
+    String daemonControlRequest(String method, String path, String bodyJson);
+    String runDaemonCtl(String action);
+    String installKsuModule(String zipPath);
+    String uninstallKsuModule();
 }

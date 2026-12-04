@@ -33,6 +33,26 @@ object LocalHttpClient {
         return readResponse(input)
     }
 
+    fun postJson(
+        input: InputStream,
+        output: OutputStream,
+        path: String,
+        bodyJson: String
+    ): HttpResponse {
+        val bodyBytes = bodyJson.toByteArray(Charsets.UTF_8)
+        val head = buildString {
+            append("POST ").append(path).append(" HTTP/1.1\r\n")
+            append("Host: ").append(LOCAL_HOST).append("\r\n")
+            append("Content-Type: application/json\r\n")
+            append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        output.write(head.toByteArray(Charsets.US_ASCII))
+        output.write(bodyBytes)
+        output.flush()
+        return readResponse(input)
+    }
+
     fun putStream(
         socketInput: InputStream,
         socketOutput: OutputStream,

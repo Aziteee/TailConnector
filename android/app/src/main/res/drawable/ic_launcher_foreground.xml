@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Subtle mesh outer nodes -->
+    <path
+        android:fillColor="#66FFFFFF"
+        android:pathData="M38,52 m-4.5,0 a4.5,4.5 0 1,0 9,0 a4.5,4.5 0 1,0 -9,0" />
+    <path
+        android:fillColor="#66FFFFFF"
+        android:pathData="M70,52 m-4.5,0 a4.5,4.5 0 1,0 9,0 a4.5,4.5 0 1,0 -9,0" />
+    <path
+        android:fillColor="#66FFFFFF"
+        android:pathData="M38,68 m-4.5,0 a4.5,4.5 0 1,0 9,0 a4.5,4.5 0 1,0 -9,0" />
+    <path
+        android:fillColor="#66FFFFFF"
+        android:pathData="M70,68 m-4.5,0 a4.5,4.5 0 1,0 9,0 a4.5,4.5 0 1,0 -9,0" />
+
+    <!-- Connected T-mesh bars -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M38,33.5 L70,33.5 A2.5,2.5 0 0,1 70,38.5 L38,38.5 A2.5,2.5 0 0,1 38,33.5 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M51.5,36 L56.5,36 L56.5,68 A2.5,2.5 0 0,1 51.5,68 Z" />
+
+    <!-- Primary bright T-mesh nodes -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M38,36 m-5.5,0 a5.5,5.5 0 1,0 11,0 a5.5,5.5 0 1,0 -11,0" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,36 m-5.5,0 a5.5,5.5 0 1,0 11,0 a5.5,5.5 0 1,0 -11,0" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M70,36 m-5.5,0 a5.5,5.5 0 1,0 11,0 a5.5,5.5 0 1,0 -11,0" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,52 m-5.5,0 a5.5,5.5 0 1,0 11,0 a5.5,5.5 0 1,0 -11,0" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,68 m-5.5,0 a5.5,5.5 0 1,0 11,0 a5.5,5.5 0 1,0 -11,0" />
+
+    <!-- Bidirectional sync link accent below -->
+    <path
+        android:fillColor="#D9FFFFFF"
+        android:pathData="M43,78 L65,78 A1.5,1.5 0 0,1 65,81 L43,81 A1.5,1.5 0 0,1 43,78 Z" />
+</vector>

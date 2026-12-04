@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.tailconnector.app.BuildConfig
+import com.tailconnector.app.R
 import com.tailconnector.app.TailConnectorApp
 import com.tailconnector.app.data.CONTENT_TYPE_TEXT
 import com.tailconnector.app.data.ClipboardPayload
@@ -55,6 +56,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
@@ -78,6 +81,7 @@ class ClipboardSyncService : Service() {
     private var debounceJob: Job? = null
     private var serverEngine: CIOApplicationEngine? = null
     private var boundHostPort: Pair<String, Int>? = null
+    private val serverMutex = Mutex()
     @Volatile
     private var lastStatusRefreshMs: Long = 0L
 
@@ -207,10 +211,12 @@ class ClipboardSyncService : Service() {
         val desiredIp = snapshot.selfIpv4
         val desired = if (desiredIp != null) desiredIp to settings.port else null
 
-        if (desired != boundHostPort) {
-            stopServer()
-            if (desired != null) {
-                startServer(desired.first, desired.second)
+        serverMutex.withLock {
+            if (desired != boundHostPort) {
+                stopServer()
+                if (desired != null) {
+                    startServer(desired.first, desired.second)
+                }
             }
         }
         updateNotificationText()
@@ -548,7 +554,7 @@ class ClipboardSyncService : Service() {
         val toggleLabel = if (syncEnabled) "Pause" else "Resume"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setSmallIcon(R.drawable.ic_stat_tailconnector)
             .setContentTitle("TailConnector")
             .setContentText(contentText)
             .setOngoing(true)
@@ -589,6 +595,10 @@ class ClipboardSyncService : Service() {
             } else {
                 context.startService(intent)
             }
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, ClipboardSyncService::class.java))
         }
     }
 }

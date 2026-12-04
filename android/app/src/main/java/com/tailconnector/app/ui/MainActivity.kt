@@ -61,12 +61,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.tailconnector.app.TailConnectorApp
 import com.tailconnector.app.clipboard.ClipboardSyncService
+import com.tailconnector.app.data.DaemonConfigDto
+import com.tailconnector.app.data.DaemonModuleState
+import com.tailconnector.app.data.DaemonStatusResponse
 import com.tailconnector.app.data.FileTarget
 import com.tailconnector.app.transfer.FileTransferService
 import com.tailconnector.app.transfer.TransferFormatters
@@ -92,7 +96,6 @@ class MainActivity : ComponentActivity() {
                 requestNotificationPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        ClipboardSyncService.start(this)
 
         setContent {
             MaterialTheme(colorScheme = lightColorScheme()) {
@@ -104,13 +107,13 @@ class MainActivity : ComponentActivity() {
                     onCancelTransfer = {
                         FileTransferService.cancelActive(this)
                     },
-                    onPullLatest = {
+                    onPullLatestAppFallback = {
                         startService(
                             Intent(this, ClipboardSyncService::class.java)
                                 .setAction(ClipboardSyncService.ACTION_PULL_LATEST)
                         )
                     },
-                    onRefreshService = {
+                    onRefreshAppFallback = {
                         startService(
                             Intent(this, ClipboardSyncService::class.java)
                                 .setAction(ClipboardSyncService.ACTION_REFRESH)
@@ -140,9 +143,10 @@ private fun MainScreen(
     onRequestBatteryExemption: () -> Unit,
     onStartTransfer: (FileTarget, List<Uri>) -> Unit,
     onCancelTransfer: () -> Unit,
-    onPullLatest: () -> Unit,
-    onRefreshService: () -> Unit
+    onPullLatestAppFallback: () -> Unit,
+    onRefreshAppFallback: () -> Unit
 ) {
+    val context = LocalContext.current
     val app = TailConnectorApp.instance
     val settings by app.settingsStore.settings.collectAsState()
     val snapshot by app.tailscaleRepository.snapshot.collectAsState()
@@ -150,6 +154,8 @@ private fun MainScreen(
     val rootGranted by app.tailscaleRepository.rootGranted.collectAsState()
     val socketPath by app.tailscaleRepository.socketPath.collectAsState()
     val lastError by app.tailscaleRepository.lastError.collectAsState()
+    val daemonModuleState by app.tailscaleRepository.daemonModuleState.collectAsState()
+    val daemonStatus by app.tailscaleRepository.daemonStatus.collectAsState()
     val boundAddress by ClipboardSyncService.boundAddress.collectAsState()
     val peerReachable by ClipboardSyncService.peerReachable.collectAsState()
     val syncLogs by ClipboardSyncService.syncLogs.collectAsState()
@@ -159,6 +165,10 @@ private fun MainScreen(
     val xposedActive = remember { XposedStatus.isModuleActive() }
     var showSettings by remember { mutableStateOf(false) }
     var pendingSendUris by remember { mutableStateOf<List<Uri>?>(null) }
+    var moduleActionDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var busyModuleOp by remember { mutableStateOf(false) }
+
+    val nativeMode = daemonModuleState?.let { !it.shouldUseAppFallback } == true
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
@@ -170,8 +180,23 @@ private fun MainScreen(
     }
 
     LaunchedEffect(Unit) {
-        onRefreshService()
+        val modState = app.tailscaleRepository.refreshDaemonState(probePeers = true)
+        if (modState.shouldUseAppFallback) {
+            ClipboardSyncService.start(context)
+            onRefreshAppFallback()
+        } else {
+            ClipboardSyncService.stop(context)
+        }
         app.tailscaleRepository.refreshStatus()
+    }
+
+    LaunchedEffect(daemonModuleState?.shouldUseAppFallback) {
+        val mod = daemonModuleState ?: return@LaunchedEffect
+        if (mod.shouldUseAppFallback) {
+            ClipboardSyncService.start(context)
+        } else {
+            ClipboardSyncService.stop(context)
+        }
     }
 
     Scaffold(
@@ -180,8 +205,13 @@ private fun MainScreen(
                 title = { Text("TailConnector") },
                 actions = {
                     IconButton(onClick = {
-                        onRefreshService()
-                        scope.launch { app.tailscaleRepository.refreshStatus() }
+                        scope.launch {
+                            val mod = app.tailscaleRepository.refreshDaemonState(probePeers = true)
+                            if (mod.shouldUseAppFallback) {
+                                onRefreshAppFallback()
+                            }
+                            app.tailscaleRepository.refreshStatus()
+                        }
                     }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh")
                     }
@@ -212,6 +242,64 @@ private fun MainScreen(
 
             item {
                 Spacer(Modifier.height(4.dp))
+                DaemonModeCard(
+                    moduleState = daemonModuleState,
+                    daemonStatus = daemonStatus,
+                    busy = busyModuleOp,
+                    onControlDaemon = { action ->
+                        scope.launch {
+                            busyModuleOp = true
+                            val res = app.tailscaleRepository.controlDaemon(action)
+                            busyModuleOp = false
+                            if (!res.ok) {
+                                moduleActionDialog = "Daemon $action" to res.output
+                            }
+                        }
+                    },
+                    onInstallModule = {
+                        scope.launch {
+                            busyModuleOp = true
+                            val res = app.tailscaleRepository.installBundledKsuModule()
+                            busyModuleOp = false
+                            val title = if (res.ok) "KernelSU Module Installed" else "Install Failed"
+                            val detail = buildString {
+                                append(res.output.ifBlank { if (res.ok) "Installed successfully." else "Unknown error" })
+                                if (res.ok) {
+                                    append("\n\nReboot your device to activate the Native Root Daemon.")
+                                }
+                            }
+                            moduleActionDialog = title to detail
+                        }
+                    },
+                    onUninstallModule = {
+                        scope.launch {
+                            busyModuleOp = true
+                            val res = app.tailscaleRepository.uninstallKsuModule()
+                            busyModuleOp = false
+                            moduleActionDialog = (if (res.ok) "Module Uninstalled" else "Uninstall Failed") to
+                                (res.output.ifBlank { "Done. Reboot recommended." })
+                        }
+                    }
+                )
+            }
+
+            item {
+                val effectiveSyncEnabled = if (nativeMode) {
+                    daemonStatus?.config?.syncEnabled ?: true
+                } else {
+                    settings.syncEnabled
+                }
+                val effectiveBound = if (nativeMode) {
+                    daemonStatus?.boundAddress
+                } else {
+                    boundAddress
+                }
+                val effectiveError = if (nativeMode) {
+                    daemonStatus?.lastError ?: lastError
+                } else {
+                    lastError
+                }
+
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
@@ -225,23 +313,37 @@ private fun MainScreen(
                             Column {
                                 Text("Clipboard Sync", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                 Text(
-                                    text = boundAddress?.let { "Listening on $it" } ?: "Not bound to Tailscale IP",
+                                    text = effectiveBound?.let { "Listening on $it" } ?: "Not bound to Tailscale IP",
                                     style = MaterialTheme.typography.bodySmall
                                 )
                             }
                             Switch(
-                                checked = settings.syncEnabled,
+                                checked = effectiveSyncEnabled,
+                                enabled = !nativeMode || daemonStatus != null,
                                 onCheckedChange = { enabled ->
-                                    app.settingsStore.update { it.copy(syncEnabled = enabled) }
+                                    if (nativeMode) {
+                                        val curCfg = daemonStatus?.config ?: return@Switch
+                                        scope.launch {
+                                            app.tailscaleRepository.updateDaemonConfig(curCfg.copy(syncEnabled = enabled))
+                                        }
+                                    } else {
+                                        app.settingsStore.update { it.copy(syncEnabled = enabled) }
+                                    }
                                 }
                             )
                         }
 
                         StatusLine("LSPosed Hook", if (xposedActive) "Active (background clipboard enabled)" else "Inactive — enable in LSPosed (scope: android) & reboot")
+                        if (nativeMode) {
+                            StatusLine(
+                                "IPC Bridge",
+                                if (daemonStatus?.hookConnected == true) "system_server connected" else "Waiting for system_server hook"
+                            )
+                        }
                         StatusLine(
                             "Root & Socket",
                             when (rootGranted) {
-                                true -> socketPath ?: "Root granted, tailscaled.sock not found"
+                                true -> (daemonStatus?.tailscaleSocket ?: socketPath) ?: "Root granted, tailscaled.sock not found"
                                 false -> "Root denied"
                                 null -> "Checking root..."
                             }
@@ -250,7 +352,7 @@ private fun MainScreen(
                             "Tailscale Node",
                             if (snapshot.selfIpv4 != null) "${snapshot.selfName} (${snapshot.selfIpv4}) · ${snapshot.backendState}" else snapshot.backendState
                         )
-                        lastError?.let {
+                        effectiveError?.let {
                             Text("Error: $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                         }
 
@@ -260,14 +362,29 @@ private fun MainScreen(
                                 Spacer(Modifier.width(6.dp))
                                 Text("Send File(s)")
                             }
-                            FilledTonalButton(onClick = onPullLatest) {
+                            FilledTonalButton(onClick = {
+                                if (nativeMode) {
+                                    scope.launch {
+                                        val ok = app.tailscaleRepository.daemonPullLatest()
+                                        Toast.makeText(
+                                            context,
+                                            if (ok) "Applied latest remote clipboard" else "No newer clipboard available",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                } else {
+                                    onPullLatestAppFallback()
+                                }
+                            }) {
                                 Icon(Icons.Default.ContentPasteGo, contentDescription = null)
                                 Spacer(Modifier.width(6.dp))
                                 Text("Pull Clip")
                             }
                         }
-                        OutlinedButton(onClick = onRequestBatteryExemption) {
-                            Text("Ignore Battery Optimization")
+                        if (!nativeMode) {
+                            OutlinedButton(onClick = onRequestBatteryExemption) {
+                                Text("Ignore Battery Optimization")
+                            }
                         }
                     }
                 }
@@ -277,47 +394,48 @@ private fun MainScreen(
                 Text("Tailnet Peers", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             }
 
-            val peers = snapshot.sameUserPeers()
-            if (peers.isEmpty()) {
-                item {
-                    Text("No peers found yet.", style = MaterialTheme.typography.bodyMedium)
-                }
-            } else {
-                items(peers, key = { it.id }) { peer ->
-                    val enabled = !settings.ignoredDeviceIds.contains(peer.id)
-                    val reachable = peerReachable[peer.id] == true
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                modifier = Modifier.weight(1f),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (peer.online) Icons.Default.CloudDone else Icons.Default.CloudOff,
-                                    contentDescription = null,
-                                    tint = if (reachable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-                                )
-                                Column {
-                                    Text(peer.hostName, fontWeight = FontWeight.Medium)
-                                    val serviceStatus = if (reachable) "TailConnector ready" else if (peer.online) "Online (no daemon)" else "Offline"
-                                    Text(
-                                        "${peer.os} · ${peer.ipv4 ?: "-"} · $serviceStatus",
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
+            if (nativeMode && daemonStatus != null) {
+                val ds = daemonStatus!!
+                if (ds.peers.isEmpty()) {
+                    item { Text("No peers found yet.", style = MaterialTheme.typography.bodyMedium) }
+                } else {
+                    items(ds.peers, key = { it.id }) { peer ->
+                        val enabled = peer.id !in ds.config.ignoredDevices && peer.hostName !in ds.config.ignoredDevices
+                        val reachable = ds.peerReachable[peer.id] == true
+                        PeerRowCard(
+                            hostName = peer.hostName,
+                            os = peer.os,
+                            ipv4 = peer.ipv4,
+                            online = peer.online,
+                            reachable = reachable,
+                            enabled = enabled,
+                            onToggle = {
+                                scope.launch {
+                                    val next = ds.config.ignoredDevices.toMutableList()
+                                    if (peer.id in next) next.remove(peer.id) else next.add(peer.id)
+                                    app.tailscaleRepository.updateDaemonConfig(ds.config.copy(ignoredDevices = next))
                                 }
                             }
-                            Switch(
-                                checked = enabled,
-                                onCheckedChange = { app.settingsStore.togglePeerIgnored(peer.id) }
-                            )
-                        }
+                        )
+                    }
+                }
+            } else {
+                val peers = snapshot.sameUserPeers()
+                if (peers.isEmpty()) {
+                    item { Text("No peers found yet.", style = MaterialTheme.typography.bodyMedium) }
+                } else {
+                    items(peers, key = { it.id }) { peer ->
+                        val enabled = !settings.ignoredDeviceIds.contains(peer.id)
+                        val reachable = peerReachable[peer.id] == true
+                        PeerRowCard(
+                            hostName = peer.hostName,
+                            os = peer.os,
+                            ipv4 = peer.ipv4,
+                            online = peer.online,
+                            reachable = reachable,
+                            enabled = enabled,
+                            onToggle = { app.settingsStore.togglePeerIgnored(peer.id) }
+                        )
                     }
                 }
             }
@@ -326,24 +444,21 @@ private fun MainScreen(
                 Text("Recent Clipboard Events", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             }
 
-            if (syncLogs.isEmpty()) {
-                item {
-                    Text("No sync activity yet.", style = MaterialTheme.typography.bodySmall)
+            if (nativeMode && daemonStatus != null) {
+                val logs = daemonStatus!!.logs
+                if (logs.isEmpty()) {
+                    item { Text("No sync activity yet.", style = MaterialTheme.typography.bodySmall) }
+                } else {
+                    items(logs) { log ->
+                        LogRowCard(log.timestampMs, log.direction, log.peerName, log.preview, log.ok)
+                    }
                 }
             } else {
-                items(syncLogs) { log ->
-                    val timeStr = remember(log.timestampMs) {
-                        SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(log.timestampMs))
-                    }
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                                "[$timeStr] ${log.direction} · ${log.peerName}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (log.ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-                            )
-                            Text(log.preview, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-                        }
+                if (syncLogs.isEmpty()) {
+                    item { Text("No sync activity yet.", style = MaterialTheme.typography.bodySmall) }
+                } else {
+                    items(syncLogs) { log ->
+                        LogRowCard(log.timestampMs, log.direction, log.peerName, log.preview, log.ok)
                     }
                 }
             }
@@ -385,12 +500,189 @@ private fun MainScreen(
 
     if (showSettings) {
         SettingsDialog(
+            nativeMode = nativeMode,
+            daemonConfig = daemonStatus?.config,
             onDismiss = { showSettings = false },
-            onSaved = {
+            onSaveAppFallback = {
                 showSettings = false
-                onRefreshService()
+                onRefreshAppFallback()
+            },
+            onSaveDaemon = { newCfg ->
+                showSettings = false
+                scope.launch {
+                    app.tailscaleRepository.updateDaemonConfig(newCfg)
+                    app.tailscaleRepository.refreshDaemonState(probePeers = true)
+                }
             }
         )
+    }
+
+    moduleActionDialog?.let { (title, message) ->
+        AlertDialog(
+            onDismissRequest = { moduleActionDialog = null },
+            title = { Text(title) },
+            text = { Text(message, style = MaterialTheme.typography.bodySmall) },
+            confirmButton = {
+                TextButton(onClick = { moduleActionDialog = null }) {
+                    Text("OK")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun DaemonModeCard(
+    moduleState: DaemonModuleState?,
+    daemonStatus: DaemonStatusResponse?,
+    busy: Boolean,
+    onControlDaemon: (String) -> Unit,
+    onInstallModule: () -> Unit,
+    onUninstallModule: () -> Unit
+) {
+    val nativeMode = moduleState?.let { !it.shouldUseAppFallback } == true
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = if (nativeMode) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant
+            }
+        )
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (moduleState == null) {
+                Text("Checking KernelSU Module...", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            } else if (nativeMode) {
+                Text(
+                    "Sync Mode: Native Root Daemon (KernelSU)",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    "App background service is disabled — clipboard sync runs in native tailconnectord.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                val statusStr = if (moduleState.running) {
+                    "Running (PID ${moduleState.pid}) · ${moduleState.moduleVersion.ifBlank { "v0.1.0" }}"
+                } else {
+                    "Stopped"
+                }
+                StatusLine("Daemon Status", statusStr)
+                daemonStatus?.let { ds ->
+                    StatusLine("Daemon Version", ds.version)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (moduleState.running) {
+                        OutlinedButton(enabled = !busy, onClick = { onControlDaemon("stop") }) {
+                            Text("Stop")
+                        }
+                        FilledTonalButton(enabled = !busy, onClick = { onControlDaemon("restart") }) {
+                            Text("Restart")
+                        }
+                    } else {
+                        Button(enabled = !busy, onClick = { onControlDaemon("start") }) {
+                            Text("Start Daemon")
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(enabled = !busy, onClick = onInstallModule) {
+                        Text("Update Module")
+                    }
+                    TextButton(enabled = !busy, onClick = onUninstallModule) {
+                        Text("Uninstall", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            } else {
+                Text(
+                    "Sync Mode: App Foreground Service (Fallback)",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (moduleState.pendingReboot) {
+                    Text(
+                        "KernelSU module (${moduleState.moduleVersion}) is staged. Reboot your device to activate Native Root Daemon mode.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                } else {
+                    Text(
+                        "Install the KernelSU module to move clipboard sync to a lightweight native root daemon so this App needs zero background presence.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Button(enabled = !busy, onClick = onInstallModule) {
+                        Text(if (busy) "Installing..." else "Install KernelSU Module")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PeerRowCard(
+    hostName: String,
+    os: String,
+    ipv4: String?,
+    online: Boolean,
+    reachable: Boolean,
+    enabled: Boolean,
+    onToggle: () -> Unit
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = if (online) Icons.Default.CloudDone else Icons.Default.CloudOff,
+                    contentDescription = null,
+                    tint = if (reachable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                )
+                Column {
+                    Text(hostName, fontWeight = FontWeight.Medium)
+                    val serviceStatus = if (reachable) "TailConnector ready" else if (online) "Online (no daemon)" else "Offline"
+                    Text(
+                        "$os · ${ipv4 ?: "-"} · $serviceStatus",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+            Switch(checked = enabled, onCheckedChange = { onToggle() })
+        }
+    }
+}
+
+@Composable
+private fun LogRowCard(
+    timestampMs: Long,
+    direction: String,
+    peerName: String,
+    preview: String,
+    ok: Boolean
+) {
+    val timeStr = remember(timestampMs) {
+        SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(timestampMs))
+    }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(
+                "[$timeStr] $direction · $peerName",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+            )
+            Text(preview, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+        }
     }
 }
 
@@ -473,19 +765,33 @@ private fun StatusLine(label: String, value: String) {
 }
 
 @Composable
-private fun SettingsDialog(onDismiss: () -> Unit, onSaved: () -> Unit) {
+private fun SettingsDialog(
+    nativeMode: Boolean,
+    daemonConfig: DaemonConfigDto?,
+    onDismiss: () -> Unit,
+    onSaveAppFallback: () -> Unit,
+    onSaveDaemon: (DaemonConfigDto) -> Unit
+) {
     val store = TailConnectorApp.instance.settingsStore
-    val current = store.settings.collectAsState().value
+    val currentApp = store.settings.collectAsState().value
 
-    var portText by remember { mutableStateOf(current.port.toString()) }
-    var tokenText by remember { mutableStateOf(current.token) }
-    var socketText by remember { mutableStateOf(current.customSocketPath) }
-    var respectSensitive by remember { mutableStateOf(current.respectSensitive) }
-    var startOnBoot by remember { mutableStateOf(current.startOnBoot) }
+    var portText by remember {
+        mutableStateOf((if (nativeMode && daemonConfig != null) daemonConfig.port else currentApp.port).toString())
+    }
+    var tokenText by remember {
+        mutableStateOf(if (nativeMode && daemonConfig != null) daemonConfig.token else currentApp.token)
+    }
+    var socketText by remember {
+        mutableStateOf(if (nativeMode && daemonConfig != null) daemonConfig.tailscaleSocket else currentApp.customSocketPath)
+    }
+    var respectSensitive by remember {
+        mutableStateOf(if (nativeMode && daemonConfig != null) daemonConfig.respectSensitive else currentApp.respectSensitive)
+    }
+    var startOnBoot by remember { mutableStateOf(currentApp.startOnBoot) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Settings") },
+        title = { Text(if (nativeMode) "Daemon Settings" else "Settings") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
@@ -514,29 +820,43 @@ private fun SettingsDialog(onDismiss: () -> Unit, onSaved: () -> Unit) {
                     Text("Skip sensitive/password clips", style = MaterialTheme.typography.bodyMedium)
                     Switch(checked = respectSensitive, onCheckedChange = { respectSensitive = it })
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Start on boot", style = MaterialTheme.typography.bodyMedium)
-                    Switch(checked = startOnBoot, onCheckedChange = { startOnBoot = it })
+                if (!nativeMode) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Start on boot", style = MaterialTheme.typography.bodyMedium)
+                        Switch(checked = startOnBoot, onCheckedChange = { startOnBoot = it })
+                    }
                 }
             }
         },
         confirmButton = {
             Button(onClick = {
-                val parsedPort = portText.toIntOrNull()?.takeIf { it in 1024..65535 } ?: current.port
-                store.update {
-                    it.copy(
-                        port = parsedPort,
-                        token = tokenText.trim(),
-                        customSocketPath = socketText.trim(),
-                        respectSensitive = respectSensitive,
-                        startOnBoot = startOnBoot
+                val basePort = if (nativeMode && daemonConfig != null) daemonConfig.port else currentApp.port
+                val parsedPort = portText.toIntOrNull()?.takeIf { it in 1024..65535 } ?: basePort
+                if (nativeMode && daemonConfig != null) {
+                    onSaveDaemon(
+                        daemonConfig.copy(
+                            port = parsedPort,
+                            token = tokenText.trim(),
+                            tailscaleSocket = socketText.trim(),
+                            respectSensitive = respectSensitive
+                        )
                     )
+                } else {
+                    store.update {
+                        it.copy(
+                            port = parsedPort,
+                            token = tokenText.trim(),
+                            customSocketPath = socketText.trim(),
+                            respectSensitive = respectSensitive,
+                            startOnBoot = startOnBoot
+                        )
+                    }
+                    onSaveAppFallback()
                 }
-                onSaved()
             }) {
                 Text("Save")
             }

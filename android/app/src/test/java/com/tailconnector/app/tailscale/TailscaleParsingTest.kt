@@ -1,5 +1,7 @@
 package com.tailconnector.app.tailscale
 
+import com.tailconnector.app.data.DaemonModuleState
+import com.tailconnector.app.data.DaemonStatusResponse
 import com.tailconnector.app.data.RawFileTarget
 import com.tailconnector.app.data.TailscaleRawStatus
 import com.tailconnector.app.data.TailscalePeer
@@ -80,5 +82,50 @@ class TailscaleParsingTest {
         val targets = json.decodeFromString<List<RawFileTarget>>(targetsJson)
         assertEquals("nrwmzDS4MF11CNTRL", targets.first().node.stableId)
         assertEquals("windows", targets.first().node.hostinfo?.os)
+    }
+
+    @Test
+    fun parsesDaemonModuleStateAndControlStatus() {
+        val uninstalled = DaemonModuleState(installed = false, enabled = false)
+        assertTrue(uninstalled.shouldUseAppFallback)
+
+        val disabled = DaemonModuleState(installed = true, enabled = false)
+        assertTrue(disabled.shouldUseAppFallback)
+
+        val active = DaemonModuleState(installed = true, enabled = true, running = true, pid = 1234)
+        assertFalse(active.shouldUseAppFallback)
+
+        val statusRaw = """
+            {
+              "running": true,
+              "pid": 1234,
+              "version": "0.1.0",
+              "bound_address": "100.108.80.84:19876",
+              "hook_connected": true,
+              "tailscale_socket": "/data/adb/shellscaled/run/tailscaled.sock",
+              "backend_state": "Running",
+              "self_id": "nLN8jc1Jj221CNTRL",
+              "self_name": "lenovo-tb522fu",
+              "self_ipv4": "100.108.80.84",
+              "config": {
+                "port": 19876,
+                "ipc_port": 19877,
+                "token": "",
+                "sync_enabled": true,
+                "respect_sensitive": true,
+                "max_text_bytes": 1048576,
+                "tailscale_socket": "",
+                "ignored_devices": ["armbian-router"]
+              },
+              "peers": [],
+              "peer_reachable": {},
+              "logs": []
+            }
+        """.trimIndent()
+        val status = json.decodeFromString<DaemonStatusResponse>(statusRaw)
+        assertTrue(status.running)
+        assertTrue(status.hookConnected)
+        assertEquals("100.108.80.84:19876", status.boundAddress)
+        assertEquals(listOf("armbian-router"), status.config.ignoredDevices)
     }
 }

@@ -1,0 +1,7 @@
+-keep class com.tailconnector.app.xposed.** { *; }
+-keep class com.tailconnector.app.root.** { *; }
+-keep class com.tailconnector.app.data.** { *; }
+-dontwarn de.robv.android.xposed.**
+-dontwarn java.lang.management.ManagementFactory
+-dontwarn java.lang.management.RuntimeMXBean
+-dontwarn org.slf4j.impl.StaticLoggerBinder

@@ -54,7 +54,10 @@ import com.tailconnector.app.transfer.FileTransferService
 import com.tailconnector.app.transfer.TransferFormatters
 import com.tailconnector.app.transfer.TransferProgressState
 import com.tailconnector.app.transfer.TransferStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 
 class ShareActivity : ComponentActivity() {
@@ -93,17 +96,25 @@ class ShareActivity : ComponentActivity() {
                         FileTransferService.cancelActive(this)
                     },
                     onSyncTextToClipboard = { text ->
-                        val svcIntent = Intent(this, ClipboardSyncService::class.java).apply {
-                            action = ClipboardSyncService.ACTION_BROADCAST_TEXT
-                            putExtra(ClipboardSyncService.EXTRA_TEXT, text)
+                        val repo = TailConnectorApp.instance.tailscaleRepository
+                        CoroutineScope(Dispatchers.Main).launch {
+                            val modState = repo.refreshDaemonState(probePeers = false)
+                            if (!modState.shouldUseAppFallback && modState.running) {
+                                repo.daemonBroadcastText(text)
+                            } else {
+                                val svcIntent = Intent(this@ShareActivity, ClipboardSyncService::class.java).apply {
+                                    action = ClipboardSyncService.ACTION_BROADCAST_TEXT
+                                    putExtra(ClipboardSyncService.EXTRA_TEXT, text)
+                                }
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    startForegroundService(svcIntent)
+                                } else {
+                                    startService(svcIntent)
+                                }
+                            }
+                            Toast.makeText(this@ShareActivity, "Broadcasted text to Tailnet", Toast.LENGTH_SHORT).show()
+                            finish()
                         }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            startForegroundService(svcIntent)
-                        } else {
-                            startService(svcIntent)
-                        }
-                        Toast.makeText(this, "Broadcasted text to Tailnet", Toast.LENGTH_SHORT).show()
-                        finish()
                     }
                 )
             }

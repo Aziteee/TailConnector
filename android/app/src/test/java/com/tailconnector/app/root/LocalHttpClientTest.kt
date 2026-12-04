@@ -78,4 +78,30 @@ class LocalHttpClientTest {
         assertTrue(progressEvents.isNotEmpty())
         assertEquals(payload.size.toLong() to payload.size.toLong(), progressEvents.last())
     }
+
+    @Test
+    fun postJsonSendsBodyAndParsesResponse() {
+        val rawResponse = (
+            "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/json\r\n" +
+                "Content-Length: 15\r\n" +
+                "\r\n" +
+                "{\"pulled\":true}"
+            ).toByteArray(Charsets.US_ASCII)
+
+        val out = ByteArrayOutputStream()
+        val resp = LocalHttpClient.postJson(
+            ByteArrayInputStream(rawResponse),
+            out,
+            "/control/pull",
+            "{\"hello\":1}"
+        )
+
+        assertEquals(200, resp.statusCode)
+        assertEquals("{\"pulled\":true}", String(resp.body, Charsets.UTF_8))
+        val sent = out.toString("UTF-8")
+        assertTrue(sent.startsWith("POST /control/pull HTTP/1.1\r\n"))
+        assertTrue(sent.contains("Content-Length: 11\r\n"))
+        assertTrue(sent.endsWith("{\"hello\":1}"))
+    }
 }

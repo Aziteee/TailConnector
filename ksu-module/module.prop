@@ -1,0 +1,6 @@
+id=tailconnectord
+name=TailConnector Daemon
+version=v0.1.0
+versionCode=1
+author=TailConnector
+description=Native Rust root clipboard sync daemon for TailConnector (zero Android App background service)
