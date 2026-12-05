@@ -152,6 +152,12 @@ fn main() {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             if msg.message == WM_TIMER {
+                if !msg.hwnd.is_null() {
+                    // Window timer on this thread (tray-icon's 15ms hover tracker). This loop never
+                    // dispatches WM_TIMER, so its owner cannot stop it; kill it or it fires forever.
+                    KillTimer(msg.hwnd, msg.wParam);
+                    continue;
+                }
                 while let Ok(event) = menu_rx.try_recv() {
                     if event.id == quit_id {
                         PostQuitMessage(0);
