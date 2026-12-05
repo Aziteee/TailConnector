@@ -20,6 +20,8 @@ import java.io.File
 object ImageNotificationHelper {
     private const val CHANNEL_ID = "clipboard_image_channel"
     private const val MAX_PREVIEW_DIM = 1024
+    private const val SYNCED_IMAGE_TIMEOUT_MS = 2 * 60 * 1000L
+    private const val SAVED_TO_GALLERY_TIMEOUT_MS = 10 * 1000L
 
     fun notificationIdForHash(sha256: String): Int {
         return 2000 + (sha256.hashCode() and 0x0FFF_FFFF)
@@ -96,6 +98,7 @@ object ImageNotificationHelper {
             .setContentText(body)
             .setContentIntent(openPendingIntent)
             .setAutoCancel(false)
+            .setTimeoutAfter(SYNCED_IMAGE_TIMEOUT_MS)
             .addAction(0, "保存到相册", savePendingIntent)
 
         if (preview != null) {
@@ -140,6 +143,7 @@ object ImageNotificationHelper {
             .setContentText("Pictures/TailConnector · 点击查看")
             .setContentIntent(viewPendingIntent)
             .setAutoCancel(true)
+            .setTimeoutAfter(SAVED_TO_GALLERY_TIMEOUT_MS)
             .setSilent(true)
             .build()
 
