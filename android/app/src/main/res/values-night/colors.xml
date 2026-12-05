@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Matches the dark theme surface so the launch window doesn't flash. -->
+    <color name="tc_window_background">#131318</color>
+</resources>
